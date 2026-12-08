@@ -1,0 +1,65 @@
+[package]
+name = "deepflate-fuzz"
+version = "0.0.0"
+license = "GPL-3.0-only"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# Stock-zlib differential oracle — the highest-value check for this codec.
+flate2 = "1"
+
+[dependencies.deepflate]
+path = ".."
+
+# Keep debug assertions and overflow checks on in the fuzz build so the fuzzer
+# trips them, while still optimizing so it runs fast.
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "embed"
+path = "fuzz_targets/embed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wedge"
+path = "fuzz_targets/wedge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lz_roundtrip"
+path = "fuzz_targets/lz_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "variants"
+path = "fuzz_targets/variants.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "container"
+path = "fuzz_targets/container.rs"
+test = false
+doc = false
+bench = false

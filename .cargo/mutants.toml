@@ -1,0 +1,226 @@
+# cargo-mutants configuration.
+#
+# RUN IT VIA `scripts/run-mutants.sh`, never `cargo mutants`
+# directly. Mutants that break a loop-advance or loop-terminate expression turn
+# into infinite allocators: `i += 2` -> `i *= 2` ate 29 GB and took the desktop
+# down, and `%` -> `+` in sha1's padding loop ate 23 GB and killed the terminal
+# scope mid-run. The wrapper is what supplies MemoryMax/MemorySwapMax=0/
+# OOMPolicy=continue so the kernel kills the runaway *test* instead of the box,
+# and what keeps the copied build trees off /tmp (a 16 GB tmpfs here, i.e. RAM).
+#
+# Note what does NOT belong in this file: a runaway allocator is a legitimately
+# CAUGHT mutant, not an exclusion. Under the cap it dies inside the cgroup and
+# gets scored correctly. Excluding it would hide a real property of the code.
+#
+# Everything below is a mutant that is provably EQUIVALENT: the mutated code has
+# identical observable behavior, so no test can ever kill it and leaving it in
+# permanently pollutes the MISSED list. Every entry needs a reason.
+#
+# The bar is "no input can distinguish the two", NOT "this seems harmless".
+# Mutants that only degrade the compression RATIO belong in the missed list, not
+# here: they are killable, just not killed yet — a ratio-regression benchmark is
+# what closes them. `hash3` is the case in point. Every candidate it returns is
+# byte-verified by `match_length`, so no mutation of it can corrupt output, and
+# it was excluded here for a while on that basis. But "cannot corrupt output" is
+# a weaker claim than "cannot be observed": a degenerate hash collapses the chain
+# and measurably worsens the ratio, which some tests already notice. Ratio-only
+# mutants stay visible.
+
+exclude_re = [
+    # `BitWriter::write_bits(value, 0)` loops `0..0`, so it writes nothing. That
+    # makes the `if bits > 0` guards around it pure optimizations: calling
+    # write_bits with a zero width is already a no-op, so widening the guard to
+    # `>= 0` cannot change the emitted stream.
+    "replace > with >= in write_token_body",
+    "replace > with >= in deflate_dynamic_block_from_freqs",
+
+    # `code = (code << 1) | bit`: the left shift always leaves a zero in the low
+    # bit, and `0 | b` == `0 ^ b`. Identical for every input.
+    "replace \\| with \\^ in HuffmanDecoder::decode",
+
+    # NOT an equivalence claim — a category error on cargo-mutants' part. These
+    # sit in `variate.rs`'s `fancy_tests` module, which is gated
+    # `#[cfg(all(test, feature = "fancy"))]`. cargo-mutants skips plain
+    # `#[cfg(test)]` modules but does not recognise the compound form, so it
+    # mutates the test helpers themselves. Mutating test code proves nothing:
+    # the "surviving" mutant is a broken helper that no other test asserts on.
+    # If the gate is ever simplified to a nested `#[cfg(test)]`, drop this.
+    "fancy_tests::",
+
+    # `hash3`'s byte assembly, `b0 << 16 | b1 << 8 | b2`. Disjoint bit ranges —
+    # 16..24, 8..16, 0..8 — so no two operands share a set bit and `|` is `^`.
+    # Both sites, both equivalent. (`|`->`&` is a different matter: it collapses
+    # the value and genuinely degrades the ratio, so it stays visible.)
+    "replace \\| with \\^ in hash3",
+
+    # `hash3`'s final mask, `(...) as usize & (HASH_SIZE - 1)`, as `^`. Note this
+    # is a stronger claim than the ratio-only argument in the header above, and it
+    # holds for a different reason:
+    #
+    #   - `v.wrapping_mul(K) >> (32 - HASH_BITS)` is a u32 shifted right by 17, so
+    #     the result is already below 2^15. The mask is a no-op.
+    #   - `x ^ (HASH_SIZE - 1)` on such an x is `0x7FFF - x`: a bijection of the
+    #     bucket space onto itself.
+    #
+    # Bucket identity never escapes `hash3` — all that matters downstream is which
+    # positions land in the same bucket — and a bijection preserves that exactly.
+    # Same chains, same walk order, byte-identical token stream. Not merely
+    # ratio-neutral: unobservable. Checked by applying it and running the suite.
+    "replace & with \\^ in hash3",
+
+    # `parse_xref_shifts`'s per-entry bound, `p + 20 > bytes.len()`, widened to
+    # `>=`. The two differ only when an entry ends flush with the end of the
+    # buffer, and there both forms return MalformedContainer:
+    #
+    #   - `>=` refuses that entry outright;
+    #   - `>` reads it, then advances `p` to `bytes.len()`, where the next turn of
+    #     the outer loop finds no "trailer" (there is no room for one) and asks
+    #     `read_uint` for a digit run of width 0, which is None.
+    #
+    # So an entry reaching the end can never be part of a table that returns Ok —
+    # the "trailer" that would end it needs seven more bytes than exist. Verified
+    # by applying the `>=` and running the suite: nothing fails. Worth recording
+    # that a full-file run once reported this one as CAUGHT, which it cannot be;
+    # that verdict was a misclassification, not coverage.
+    "replace > with >= in parse_xref_shifts",
+
+    # The RFC 1950 header check value, `u16::from(cmf) << 8 | u16::from(flg)`,
+    # written identically in both functions that validate a zlib header. Disjoint
+    # bit ranges again — the shifted CMF owns 8..16 and FLG owns 0..8 — so `|`
+    # and `^` agree on every pair of bytes. One `|` in each function, so neither
+    # name suppresses anything else. `|`->`&` zeroes the value and makes every
+    # check value look like a multiple of 31; both are killed by
+    # `zlib_{split,stream_len}_needs_the_method_and_the_check_value_together`.
+    "replace \\| with \\^ in zlib_split",
+    "replace \\| with \\^ in zlib_stream_len",
+
+    # SHA-1's two non-linear round functions, both of which have XOR forms:
+    #
+    #   Ch(b,c,d)  = (b & c) | (!b & d)      rounds 0..20
+    #   Maj(b,c,d) = (b & c) | (b & d) | (c & d)   rounds 40..60
+    #
+    # Ch's two terms are disjoint — one needs the bit of `b` set, the other needs
+    # it clear — so they never overlap and `|` is `^`. Maj agrees with `^` on all
+    # eight bit patterns of (b,c,d), including 111 where all three terms are set
+    # and `1^1^1` is still 1. Both hold for either `|` in Maj on its own, since
+    # `^` binds tighter than `|`. Checked by applying each of the three swaps in
+    # turn and re-running the FIPS 180-4 vectors: all still pass. Only the `^`
+    # swaps — `|`->`&` is killable and is killed by those same vectors.
+    "replace \\| with \\^ in sha1",
+
+    # `find`'s `from > hay.len()` guard, widened to `>=`. They differ only at
+    # `from == hay.len()`, where the original goes on to slice `hay[from..]` into
+    # an empty slice, and `windows(n)` over an empty slice yields nothing, so
+    # `position` returns None either way. (The needle cannot be empty here — the
+    # other half of the disjunction has already returned.)
+    #
+    # Anchored with `$`, and it has to be: `find` is a prefix of `find_eocd`,
+    # `find_pdf_carrier` and `find_subslice`, so the unanchored form would
+    # silently swallow their mutants too. Verified against those exact names.
+    "replace > with >= in find$",
+
+    # `read_u24_be`'s assembly, `b0 << 16 | b1 << 8 | b2`. Both `|`s, and the same
+    # argument yet again: the three operands own bits 16..24, 8..16 and 0..8, so
+    # no two of them ever share a set bit and `|` and `^` agree on every input.
+    # Both sites are covered by this one name and both are equivalent, so nothing
+    # killable is suppressed — `|`->`&` collapses the result and is killed by
+    # `read_u24_be_keeps_all_three_octets_distinct`.
+    "replace \\| with \\^ in read_u24_be",
+
+    # `sniff`'s zlib header, `u16::from(first) << 8 | u16::from(second)`. Same
+    # argument once more: the shifted byte owns bits 8..16 and the other owns
+    # 0..8, so they never share a set bit and `|` and `^` agree on every pair.
+    # Verified by applying the `^` and running the whole suite at 5000 proptest
+    # cases: nothing fails. Note this covers only the `^` swap — `|`->`&` zeroes
+    # the header outright, making every check value look like a multiple of 31,
+    # and is killed by `sniff_zlib_needs_both_the_method_and_the_check_value`.
+    "replace \\| with \\^ in sniff",
+
+    # gzip FEXTRA's XLEN, `u16::from(lo) | u16::from(hi) << 8`. Same argument: the
+    # two operands occupy disjoint bit ranges (0..8 and 8..16), so they never share
+    # a set bit and `|` and `^` agree on every pair of bytes. Note this covers only
+    # the `^` swap - `|`->`&` is very much killable and is killed by
+    # `gzip_with_an_extra_field_skips_exactly_xlen_bytes`.
+    "replace \\| with \\^ in unwrap_gzip",
+
+    # `run_end = i + 1` -> `i * 1` (i.e. `run_end = i`). The scan loop that
+    # follows re-tests `lengths[run_end] == value`, which is true by construction
+    # at `i`, so it advances to the same end and `run_end - i` is unchanged.
+    "replace \\+ with \\* in rle_encode_lengths",
+
+    # `canonicalize`'s top-up guard `*last_len < 258` -> `<=`. The two differ only
+    # when `last_len` is already 258, and there the very next line computes
+    # `take = (258 - 258).min(remaining)` = 0, so `last_len += 0` and
+    # `remaining -= 0` leave every value untouched and control reaches the same
+    # push. Verified by running both versions against each other over all 134676
+    # inputs that can reach the guard (lengths 1..=258, equal and unequal
+    # distances, runs of 2..=6 matches, literal/EOB interleavings): zero differ.
+    "replace < with <= in canonicalize",
+
+    # NOTE for anyone adding an entry here: these are regexes matched against the
+    # whole mutant name, and a name carries no operand — so "replace * with + in
+    # f" catches EVERY `*` in `f`, not the one you had in mind. Two entries for
+    # `mca_detect` were removed for exactly that: they were suppressing three
+    # killable mutants that the tests do catch. Prefer restructuring the code so
+    # an equivalent mutant cannot arise (a named constant, `== 0` instead of
+    # `< 1`) over an exclusion that cannot be aimed. And escape `*`, `+`, `|`,
+    # `^`, `?`, `(`, `)` — an unescaped one silently matches nothing.
+
+    # `unwrap_tiff`'s per-entry bound, `entry + 12 > bytes.len()`, in both the
+    # widened (`>=`) and narrowed (`==`) forms. Either way the function still
+    # returns MalformedContainer on exactly the same inputs, because the bound is
+    # a fast-fail for something the next read catches anyway:
+    #
+    #   entry_i + 12 == first_ifd + 2 + (i+1)*12,  and i+1 <= num,
+    #   so entry_i + 12 <= first_ifd + 2 + num*12 == next_ifd_pos.
+    #
+    # So whenever an entry runs past the end, `next_ifd_pos` does too, and the
+    # `read_u32e` of the next-IFD pointer right after the loop fails with the same
+    # error. `>=` fires one input early (an entry ending exactly at EOF) and `==`
+    # fires only on that one input instead of the overruns, and both land on the
+    # same `Err`. Every read inside the loop is bounds-checked and returns Option,
+    # so proceeding past a bad entry cannot panic either.
+    "replace > with >= in unwrap_tiff",
+    "replace > with == in unwrap_tiff",
+
+    # All four of `parse_direct_length`'s `p < to` scans, widened to `p <= to`.
+    # They differ from the originals only in what happens at `p == to`, where the
+    # widened form reads `bytes[to]` instead of stopping. Its sole caller is
+    # `find_pdf_carrier`, which passes `to = kw` with `bytes[kw..]` starting
+    # "stream" — so `bytes[to]` is always `b's'`, which is neither whitespace
+    # (the 2084 and 2096 scans) nor a digit (2088 and the 2099 test). Every one
+    # of the four therefore takes the same branch either way. NOTE the dependency:
+    # this holds because of that one call site, so a second caller passing a `to`
+    # that lands on whitespace or a digit would make these killable again — and
+    # one passing `to == bytes.len()` would make the widened form panic.
+    "replace < with <= in parse_direct_length",
+
+    # `find_pdf_carrier`'s `kw > 0` guard before reading `bytes[kw - 1]`, widened
+    # to `kw >= 0`. The two differ only at `kw == 0`, and `find_pdf_carrier` runs
+    # only from `unwrap_pdf` after it has confirmed the file starts with `%PDF-`,
+    # so the earliest a "stream" match can begin is index 5. (`>= 0` on a usize is
+    # vacuously true, so the mutant is really "always read bytes[kw - 1]" — which
+    # is what the original does for every kw that can occur.)
+    "replace > with >= in find_pdf_carrier",
+
+    # `build_stream`'s `digit > 0` guard is a shortcut, not a decision: at digit 0
+    # `append_decomposition` emits exactly `Match { length, distance }` — the same
+    # token the `other` arm pushes — so calling it anyway changes nothing. (The
+    # `>= 0` variant is the same mutation, since `digit` is a usize and the
+    # comparison is vacuously true.) Pinned by
+    # `decomposition_zero_is_the_identity_for_every_length`, which checks all 256
+    # encodable lengths. NOTE the dependency: this holds only because
+    # `canonicalize` never emits a match below 3 — when it could (fixed here), a
+    # short match took append_decomposition's literal branch and the two arms
+    # genuinely diverged.
+    "replace match guard digit > 0 with true in build_stream",
+    "replace > with >= in build_stream",
+]
+
+# Deliberately NOT excluded, and recorded here so no one adds them later: the
+# two surviving mutants in gui/src/theme.rs, `follow_system -> ()` and
+# `watch -> Ok(())`. Blanking either body stops the window following the desktop
+# theme, so they are observable, not equivalent, and this list is equivalents
+# only. They can be killed only by a portal-gated integration test that skips
+# without a live session bus, which this headless harness never provides, so
+# they stay in the missed list permanently. Full rationale on `follow_system`.

@@ -1,0 +1,37 @@
+[package]
+name = "deepflate-gui"
+version = "1.0.0"
+edition = "2024"
+# Minimum supported Rust: egui/eframe 0.35 declare 1.92; checked by building on 1.91 (refused) and 1.92.
+rust-version = "1.92"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+deepflate = { path = ".." }
+# egui/eframe draw every widget themselves, so the window looks and behaves the
+# same on GNOME, KDE, or a bare WM. Default features carry both the Wayland and
+# X11 backends.
+eframe = "0.35"
+# File dialogs through the XDG desktop portal, pinned explicitly: the portal
+# hands the job to whichever chooser the host desktop provides (GNOME's on
+# GNOME, Plasma's on KDE) and, unlike the `gtk3` backend, drags no GTK runtime
+# in behind it.
+rfd = { version = "0.17", default-features = false, features = [
+    "xdg-portal",
+    "wayland",
+] }
+# Asking the portal for the desktop's light/dark preference. Already in the tree
+# behind rfd and accesskit, so this costs a name rather than a build.
+zbus = "5"
+
+[dev-dependencies]
+# Drives the immediate-mode panels headlessly so the draw code is actually
+# exercised by tests. Without it every `*_ui` method can be replaced with a
+# no-op and nothing notices — the panels simply do not appear, and no assertion
+# reaches them. Version-locked to egui: the harness re-exports egui's own types,
+# so a mismatch here is a compile error rather than a subtle one. Dev-only, so
+# the shipped GUI carries none of it (and the codec crate remains untouched).
+# `wgpu` lets the ignored `docs_screenshots` test render real screenshots of the
+# window for docs/images/; egui-wgpu is already in the tree through eframe.
+egui_kittest = { version = "0.35", features = ["wgpu"] }

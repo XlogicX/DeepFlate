@@ -1,0 +1,47 @@
+[package]
+name = "deepflate"
+version = "1.0.0"
+edition = "2024"
+# Minimum supported Rust: `u64::is_multiple_of` (stable in 1.87) is the newest std API the codec and CLI use;
+# checked by building every target on 1.86 (fails) and 1.87 (passes).
+rust-version = "1.87"
+license = "GPL-3.0-only"
+# Not published to crates.io. This is now a choice rather than a blocker — the
+# licence below settles what used to hold it back — and it keeps `cargo deny`
+# skipping the first-party crates as private (see deny.toml). Flip it if this
+# ever ships as a crate.
+publish = false
+
+# The GUI lives in its own crate so the codec stays dependency-free. `fuzz` is
+# excluded because cargo-fuzz manages that crate's manifest itself.
+[workspace]
+members = ["gui"]
+exclude = ["fuzz"]
+
+[features]
+# The codec proper carries no dependencies. `fancy` is the one feature that
+# does — the checksum-grinding watermark needs real hash functions — so it is
+# opt-in-able-out: on by default (the CLI and GUI want it), but a library user
+# who only needs the codec can `--no-default-features` and get a clean tree.
+default = ["fancy"]
+fancy = ["dep:md-5", "dep:sha2"]
+
+[dependencies]
+# Hashes for the `fancy` watermark only, hence optional. RustCrypto, pinned to
+# the 0.10 digest generation both crates share.
+md-5 = { version = "0.10", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[dev-dependencies]
+# Test-only differential oracle (stock zlib). Never part of the shipped codec.
+flate2 = "1"
+# Property-based testing: random-input invariants (roundtrip, no-panic).
+proptest = "1"
+
+# `cargo machete` reports md-5 as unused. It is not: the *package* is `md-5`
+# but its lib target is `md5`, so the source says `use md5::{Digest, Md5}` and
+# the tool's name search does not connect the two. Listed here so a clean
+# machete run keeps meaning something — a finding that is always present and
+# always ignored trains you to skip the whole report.
+[package.metadata.cargo-machete]
+ignored = ["md-5"]

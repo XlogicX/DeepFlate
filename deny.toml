@@ -1,0 +1,74 @@
+# cargo-deny policy — supply-chain guardrails for the dependency tree.
+#
+#   RUN IT AS:  cargo deny --workspace check
+#
+# The `--workspace` is REQUIRED. `deepflate` (the codec) does not depend on
+# `deepflate-gui`, so without it cargo-deny roots the graph at the codec and
+# silently skips the GUI's entire eframe/egui/winit tree — where nearly all the
+# third-party licenses and the lone advisory actually live.
+#
+# Advisories update independently of the code, so a green build can go red with
+# no commit; this is meant for CI and pre-release, and it never touches the
+# shipped binary. The codec itself is dependency-free; only the `fancy` feature
+# pulls runtime deps (md-5/sha2 + a little RustCrypto). The bans check will warn
+# about duplicate versions (bitflags, thiserror v1+v2, …) — expected drift from
+# the large eframe tree, surfaced but not fatal.
+
+[advisories]
+version = 2
+# Check unmaintained crates too (matches `cargo audit`), not just vulnerabilities.
+unmaintained = "all"
+ignore = [
+    # ttf-parser reaches the tree transitively through the GUI's egui text stack.
+    # It is flagged UNMAINTAINED, not vulnerable — there is no fix to adopt and
+    # nothing to do until eframe moves off it. Revisit when eframe updates.
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained-only advisory on a transitive GUI font-parser dep; no vulnerability, no fix available" },
+    # zvariant, zvariant_derive and zbus_names were folded into zbus 6 and are
+    # flagged UNMAINTAINED, not vulnerable. They come in through zbus 5, which
+    # egui's accessibility layer (accesskit_unix, atspi) still requires, so
+    # moving our own zbus dependency to 6 would only add a second copy. Revisit
+    # when eframe/accesskit move to zbus 6. (Checked 2026-12-07.)
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained-only, merged into zbus 6; pulled in by accesskit via zbus 5" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained-only, merged into zbus 6; pulled in by accesskit via zbus 5" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained-only, merged into zbus 6; pulled in by accesskit via zbus 5" },
+]
+
+[licenses]
+version = 2
+# Permissive licenses actually present across the resolved tree. GPL/LGPL are
+# deliberately absent: the only crates carrying them (self_cell, r-efi) are
+# OR-dual-licensed and satisfied via Apache-2.0/MIT, so a future GPL-ONLY
+# dependency would still be rejected rather than slipping in unnoticed.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "Unlicense",
+    # egui bundles default fonts; these cover the font (not code) portion of
+    # epaint_default_fonts, whose AND expression requires them.
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+# The workspace's own crates are GPL-3.0-only, which is deliberately absent from
+# the allow list above — that list governs what may be pulled *in*, and a GPL
+# dependency would be a real finding. Our own licence is not a supply-chain
+# question, so skip the crates we publish nothing from. (`private` keys off
+# `publish = false`; if that is ever flipped, add GPL-3.0-only to `allow` or this
+# check starts failing on our own code.)
+private = { ignore = true }
+
+[bans]
+# Duplicate versions are bloat/drift, worth seeing but not worth failing over.
+multiple-versions = "warn"
+
+[sources]
+# Crates from crates.io only; an unknown registry or git source is refused.
+unknown-registry = "deny"
+unknown-git = "deny"
